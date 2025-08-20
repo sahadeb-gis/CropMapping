@@ -1,0 +1,188 @@
+
+// Principal Component Analysis
+var roi = ee.FeatureCollection("projects/ee-karmagis/assets/Tobacco_study_area");
+
+// Replace asset folder used in feature creation
+var exportPath= 'projects/ee-sahadeb/assets/tobacco/';
+
+// Path to the exported images
+var s2Composite = ee.Image(exportPath + 'tobacco_features');
+print(s2Composite, 'before PCA');
+
+var ngs = ee.Image(exportPath + 'ngs');
+var gsGlcm = ee.Image(exportPath + 'gsGlcm');
+var neighbors = ee.Image(exportPath + 'neighbors');
+
+// print(ngs);
+// print(gsGlcm);
+// print(neighbors);
+
+// Run the PCA function 
+
+var ngsPCA = PCA(ngs, 'ngs').select(['pc1', 'pc2', 'pc3'], ['ngs_pc1', 'ngs_pc2', 'ngs_pc3']);
+var glcmPCA = PCA(gsGlcm, 'gs').select(['pc1', 'pc2', 'pc3'], ['glcm_pc1', 'glcm_pc2', 'glcm_pc3']);
+var nbPCA = PCA(neighbors, 'nb').select(['pc1', 'pc2', 'pc3'], ['nb_pc1', 'nb_pc2', 'nb_pc3']);
+
+//print(ngsPCA); 
+
+var s2Composite= s2Composite.addBands(ngsPCA).addBands(glcmPCA).addBands(nbPCA);
+
+//print(s2Composite, 'with PCA');
+
+////////////////////////////////////////////////////////////////////////////////////
+
+/////////////////////////// //Normalize features/////////////////////////////////////////////
+function normalize(image){
+  var bandNames = image.bandNames();
+  // Compute min and max of the image
+  var minDict = image.reduceRegion({
+    reducer: ee.Reducer.min(),
+    geometry: roi,
+    scale: 10,
+    maxPixels: 1e9,
+    bestEffort: true,
+    tileScale: 16
+  });
+  var maxDict = image.reduceRegion({
+    reducer: ee.Reducer.max(),
+    geometry: roi,
+    scale: 10,
+    maxPixels: 1e9,
+    bestEffort: true,
+    tileScale: 16
+  });
+  var mins = ee.Image.constant(minDict.values(bandNames));
+  var maxs = ee.Image.constant(maxDict.values(bandNames));
+
+  var normalized = image.subtract(mins).divide(maxs.subtract(mins));
+  return normalized;
+}
+
+var s2_indexed = normalize(s2Composite);
+
+//print(s2_indexed, 'normalized');
+
+var s2optics2024 = ee.Image(exportPath + 's2composite2024');
+print(s2optics2024)
+
+var s2optics2024norm = normalize(s2optics2024);
+
+
+Export.image.toAsset({
+  image: s2_indexed.clip(roi),
+  description: 'normalize',
+  assetId: exportPath + 'normalize',
+  region: roi,
+  scale: 10,
+  maxPixels: 1e10
+});
+
+Export.image.toAsset({
+  image: s2optics2024norm.clip(roi),
+  description: 's2optics2024norm',
+  assetId: exportPath + 's2optics2024norm',
+  region: roi,
+  scale: 10,
+  maxPixels: 1e10
+});
+
+
+
+///////////////////////////////////////////////////////////////////////////
+
+
+
+
+
+//************************************************************************** 
+// Function for PCA
+//************************************************************************** 
+function PCA(maskedImage){
+  var image = maskedImage.unmask()
+  var scale = scale;
+  var region = roi;
+  var bandNames = image.bandNames();
+  // Mean center the data to enable a faster covariance reducer
+  // and an SD stretch of the principal components.
+  var meanDict = image.reduceRegion({
+    reducer: ee.Reducer.mean(),
+    geometry: region,
+    scale: scale,
+    maxPixels: 1e13,
+    tileScale: 16
+  });
+  var means = ee.Image.constant(meanDict.values(bandNames));
+  var centered = image.subtract(means);
+  // This helper function returns a list of new band names.
+  var getNewBandNames = function(prefix) {
+    var seq = ee.List.sequence(1, bandNames.length());
+    return seq.map(function(b) {
+      return ee.String(prefix).cat(ee.Number(b).int());
+    });
+  };
+  // This function accepts mean centered imagery, a scale and
+  // a region in which to perform the analysis.  It returns the
+  // Principal Components (PC) in the region as a new image.
+  var getPrincipalComponents = function(centered, scale, region) {
+    // Collapse the bands of the image into a 1D array per pixel.
+    var arrays = centered.toArray();
+    
+    // Compute the covariance of the bands within the region.
+    var covar = arrays.reduceRegion({
+      reducer: ee.Reducer.centeredCovariance(),
+      geometry: region,
+      scale: scale,
+      maxPixels: 1e13,
+      tileScale: 16
+    });
+
+    // Get the 'array' covariance result and cast to an array.
+    // This represents the band-to-band covariance within the region.
+    var covarArray = ee.Array(covar.get('array'));
+
+    // Perform an eigen analysis and slice apart the values and vectors.
+    var eigens = covarArray.eigen();
+
+    // This is a P-length vector of Eigenvalues.
+    var eigenValues = eigens.slice(1, 0, 1);
+    
+    // Compute Percentage Variance of each component
+    // This will allow us to decide how many components capture
+    // most of the variance in the input
+    var eigenValuesList = eigenValues.toList().flatten()
+    var total = eigenValuesList.reduce(ee.Reducer.sum())
+
+    var percentageVariance = eigenValuesList.map(function(item) {
+      var component = eigenValuesList.indexOf(item).add(1).format('%02d')
+      var variance = ee.Number(item).divide(total).multiply(100).format('%.2f')
+      return ee.List([component, variance])
+    })
+    // Create a dictionary that will be used to set properties on final image
+    var varianceDict = ee.Dictionary(percentageVariance.flatten())
+    // This is a PxP matrix with eigenvectors in rows.
+    var eigenVectors = eigens.slice(1, 1);
+    // Convert the array image to 2D arrays for matrix computations.
+    var arrayImage = arrays.toArray(1);
+
+    // Left multiply the image array by the matrix of eigenvectors.
+    var principalComponents = ee.Image(eigenVectors).matrixMultiply(arrayImage);
+
+    // Turn the square roots of the Eigenvalues into a P-band image.
+    // Call abs() to turn negative eigenvalues to positive before
+    // taking the square root
+    var sdImage = ee.Image(eigenValues.abs().sqrt())
+      .arrayProject([0]).arrayFlatten([getNewBandNames('sd')]);
+
+    // Turn the PCs into a P-band image, normalized by SD.
+    return principalComponents
+      // Throw out an an unneeded dimension, [[]] -> [].
+      .arrayProject([0])
+      // Make the one band array image a multi-band image, [] -> image.
+      .arrayFlatten([getNewBandNames('pc')])
+      // Normalize the PCs by their SDs.
+      .divide(sdImage)
+      .set(varianceDict);
+  };
+  var pcImage = getPrincipalComponents(centered, scale, region);
+  return pcImage.mask(maskedImage.mask());
+}

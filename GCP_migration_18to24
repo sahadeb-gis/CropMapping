@@ -1,0 +1,123 @@
+// Load the 2018 and 2024 S2 Composites
+var exportPath = 'projects/ee-sahadeb/assets/tobacco/';
+var s2Composite2018 = ee.Image(exportPath + 'normalize2018');
+var s2Composite2024 = ee.Image(exportPath + 'normalize');
+
+// Load the 2018 GCP polygons
+var fieldPolygon2018 = ee.FeatureCollection("projects/ee-sahadeb/assets/tobacco/GCP_2018");
+
+// Load the 2024 study area (ROI)
+var roi2024 = ee.FeatureCollection('projects/ee-karmagis/assets/esri_cropmask_2024');
+
+// Center the map on the study area
+Map.centerObject(roi2024, 10);
+
+// Add the composites to the map for visualization
+Map.addLayer(s2Composite2018.clip(roi2024), {bands: ['B8', 'B4', 'B3'], min: 0, max: 3000}, '2018 Composite', false);
+Map.addLayer(s2Composite2024.clip(roi2024), {bands: ['B8', 'B4', 'B3'], min: 0, max: 3000}, '2024 Composite');
+
+
+//=====================================================================================
+// FIX: Select the same bands for both images to resolve the band count error.
+//=====================================================================================
+var bands2018 = s2Composite2018.bandNames();
+var s2Composite2024_consistent = s2Composite2024.select(bands2018);
+
+
+//=====================================================================================
+// Helper function to get N random points per class from polygons
+//=====================================================================================
+var getPointsPerClass = function(polygons, classProperty, nPointsPerClass) {
+  var classValues = polygons.aggregate_array(classProperty).distinct();
+  var sampledPointsList = classValues.map(function(classId) {
+    classId = ee.Number(classId);
+    var classPolygons = polygons.filter(ee.Filter.eq(classProperty, classId));
+    var points = ee.FeatureCollection.randomPoints(classPolygons, nPointsPerClass);
+    var taggedPoints = points.map(function(pt) {
+      return pt.set(classProperty, classId);
+    });
+    return taggedPoints;
+  });
+  return ee.FeatureCollection(sampledPointsList).flatten();
+};
+
+
+//=====================================================================================
+// GCP Migration from 2018 to 2024
+//=====================================================================================
+
+// Generate 300 random points per class from the 2018 GCP polygons
+var GCPs_2018 = getPointsPerClass(fieldPolygon2018, 'Id', 300);
+Map.addLayer(GCPs_2018, {color: 'red'}, '2018 GCPs', false);
+
+// Compute Spectral Distance between 2018 and 2024 images
+var distance = s2Composite2018.spectralDistance(s2Composite2024_consistent, 'sam');
+
+// Get the spectral distance value at each 2018 GCP point
+var gcpWithDistance = distance.sampleRegions({
+  collection: GCPs_2018,
+  scale: 10,
+  tileScale: 16,
+  geometries: true
+});
+
+// Filter the GCPs based on a spectral distance threshold of 0.4
+var threshold = 0.5;
+var migratedGcp = gcpWithDistance.filter(ee.Filter.lt('distance', threshold));
+print('Migrated 2018 GCPs for 2024 (threshold 0.4):', migratedGcp.size());
+Map.addLayer(migratedGcp, {color: 'blue'}, 'Migrated GCPs (for 2024)');
+
+
+//=====================================================================================
+// Classification of 2024 image using migrated GCPs
+//=====================================================================================
+
+// Overlay the migrated points on the 2024 image to get training data
+var training = s2Composite2024_consistent.sampleRegions({
+  collection: migratedGcp,
+  properties: ['Id'],
+  scale: 10,
+  tileScale: 16
+});
+
+// Train a Random Forest classifier
+var classifier = ee.Classifier.smileRandomForest(50).train({
+  features: training,
+  classProperty: 'Id',
+  inputProperties: s2Composite2024_consistent.bandNames()
+});
+
+// Classify the 2024 image
+var classified = s2Composite2024_consistent.classify(classifier);
+
+// Set a palette for the classified map
+var palette = ['#cc6d8f', '#ffc107', '#1e88e5', '#004d40' ];
+Map.addLayer(classified.clip(roi2024), {min: 0, max: 3, palette: palette}, '2024 Classification (using 2018 GCPs)');
+
+
+//=====================================================================================
+// Validation of the 2024 classification using 2024 GCPs
+//=====================================================================================
+
+// Load the 2024 Ground Control Polygons
+var fieldPolygon2024 = ee.FeatureCollection("projects/ee-sahadeb/assets/tobacco/GCP_2024");
+
+// Generate 300 random points per class from the 2024 GCP polygons for validation
+var validationGcp_2024 = getPointsPerClass(fieldPolygon2024, 'Id', 300);
+print('2024 Validation GCPs:', validationGcp_2024.size());
+Map.addLayer(validationGcp_2024, {color: 'green'}, '2024 Validation GCPs', false);
+
+
+// Sample the already classified image using the 2024 validation points
+var validationData = classified.sampleRegions({
+  collection: validationGcp_2024,
+  properties: ['Id'],
+  tileScale: 16,
+  scale: 10,
+});
+
+
+// Compute the confusion matrix and accuracy using the 2024 validation points
+var confusionMatrix2024 = validationData.errorMatrix('Id', 'classification');
+print('Confusion Matrix (2024 classification validated with 2024 GCPs):', confusionMatrix2024);
+print('Overall Accuracy (2024 classification validated with 2024 GCPs):', confusionMatrix2024.accuracy());

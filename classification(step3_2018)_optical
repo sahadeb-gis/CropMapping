@@ -1,0 +1,153 @@
+
+
+//new ////
+
+
+//=============================
+// LOAD DATA & PREP
+//=============================
+var exportPath = 'projects/ee-sahadeb/assets/tobacco/';
+var s2Composite = ee.Image(exportPath + 's2optics2018norm');
+print('S2 optical only:', s2Composite);
+
+
+// Study Area
+var roi = ee.FeatureCollection("projects/ee-karmagis/assets/esri_cropMask");
+Map.centerObject(roi, 10);
+Map.addLayer(roi, {color: 'black'}, "Tobacco Study Area", false);
+Map.addLayer(s2Composite.clip(roi), {bands: ['B8', 'B4', 'B3'], min: 0, max: 3000}, 'S2 Features Composite');
+
+// Ground Control Points
+var fieldPolygon = ee.FeatureCollection("projects/ee-sahadeb/assets/tobacco/GCP_2018");
+
+// Function to get N random points per class
+var getPointsPerClass = function(polygons, classProperty, nPointsPerClass) {
+  var classValues = polygons.aggregate_array(classProperty).distinct();
+  var sampledPointsList = classValues.map(function(classId) {
+    classId = ee.Number(classId);
+    var classPolygons = polygons.filter(ee.Filter.eq(classProperty, classId));
+    var points = ee.FeatureCollection.randomPoints(classPolygons, nPointsPerClass);
+    var taggedPoints = points.map(function(pt) {
+      return pt.set(classProperty, classId);
+    });
+    return taggedPoints;
+  });
+  return ee.FeatureCollection(sampledPointsList).flatten();
+};
+
+var GCPs = getPointsPerClass(fieldPolygon, 'Id', 300);
+print('Sampled Point GCPs:', GCPs);
+
+//=============================
+// SAMPLE & SPLIT
+//=============================
+var s2Bands = s2Composite.bandNames();
+var s2Sample = s2Composite.select(s2Bands)
+  .sampleRegions({
+    collection: GCPs,
+    properties: ['Id'],
+    scale: 10,
+    geometries: true
+  });
+
+var s2WithRandom = s2Sample.randomColumn('random');
+var s2Train = s2WithRandom.filter(ee.Filter.lt('random', 0.7));
+var s2Test = s2WithRandom.filter(ee.Filter.gte('random', 0.7));
+
+//=============================
+// CLASSIFIER DEFINITIONS
+//=============================
+var classifiers = [
+  {name: 'Random Forest', classifier: ee.Classifier.smileRandomForest(100)},
+  {name: 'Naive Bayes', classifier: ee.Classifier.smileNaiveBayes()},
+  {name: 'SVM', classifier: ee.Classifier.libsvm()},
+  {name: 'CART', classifier: ee.Classifier.smileCart()},
+  {name: 'Gradient Tree Boost', classifier: ee.Classifier.smileGradientTreeBoost(100)},
+  {name: 'Minimum Distance', classifier: ee.Classifier.minimumDistance()}
+];
+
+// Tree-based classifiers for which feature importance is supported
+var explainableClassifiers = ['Random Forest', 'CART', 'Gradient Tree Boost'];
+
+var classPalette = ['red', 'green', 'orange']; // 1=Tobacco, 2=Winter crops, 3=Paddy
+
+//=============================
+// CLASSIFICATION FUNCTION
+//=============================
+function trainEvaluateAndVisualize(classifierInfo) {
+  var name = classifierInfo.name;
+  var classifier = classifierInfo.classifier;
+
+  var trained = classifier.train({
+    features: s2Train,
+    classProperty: 'Id',
+    inputProperties: s2Bands
+  });
+
+  var classified = s2Composite.select(s2Bands).classify(trained);
+  var validated = s2Test.classify(trained);
+  var confMatrix = validated.errorMatrix('Id', 'classification');
+
+  var oa = confMatrix.accuracy();
+  var kappa = confMatrix.kappa();
+  var recall = confMatrix.producersAccuracy();
+  var precision = confMatrix.consumersAccuracy().transpose();
+  var f1 = confMatrix.fscore();
+  
+// var iou = p.multiply(r).divide(p.add(r).subtract(p.multiply(r)))
+// var sumiou = iou.transpose().toList().map(function(lis) {return ee.List(lis).reduce(ee.Reducer.sum())})
+// var miou = ee.Number(sumiou.get(0)).divide(4)
+  var iou = precision.multiply(recall).divide(precision.add(recall).subtract(precision.multiply(recall)));
+  var sumiou = iou.transpose().toList().map(function(lis) {return ee.List(lis).reduce(ee.Reducer.sum())})
+  var miou = ee.Number(sumiou.get(0)).divide(4)
+  //var miou = ee.Number(iou.toList().reduce(ee.Reducer.mean()));
+
+  // Print performance
+  print(name + ' Confusion Matrix:', confMatrix);
+  print(name + ' Accuracy:', oa);
+  print(name + ' Kappa:', kappa);
+  print(name + ' Recall:', recall);
+  print(name + ' Precision:', precision);
+  print(name + ' F1 Score:', f1);
+  print(name + ' IoU:', iou);
+  print(name + ' mIoU:', miou);
+
+  // Add layer to map
+  Map.addLayer(classified.clip(roi), {min: 1, max: 3, palette: classPalette}, name + ' Classification');
+
+  // Feature Importance
+  if (explainableClassifiers.indexOf(name) !== -1) {
+    var explanation = trained.explain();
+    var importance = ee.Dictionary(explanation.get('importance'));
+    var total = importance.values().reduce(ee.Reducer.sum());
+    var relImportance = importance.map(function(key, val) {
+      return ee.Number(val).multiply(100).divide(total);
+    });
+    print(name + ' Relative Feature Importance (%):', relImportance);
+  }
+
+  // Area Calculation
+  var classArea = ee.Image.pixelArea()
+    .addBands(classified)
+    .reduceRegion({
+      reducer: ee.Reducer.sum().group({
+        groupField: 1,
+        groupName: 'class'
+      }),
+      geometry: roi,
+      scale: 10,
+      maxPixels: 1e13
+    });
+
+  print(name + ' Area by Class (sq.m):', classArea);
+}
+
+//=============================
+// RUN FOR ALL CLASSIFIERS
+//=============================
+classifiers.forEach(trainEvaluateAndVisualize);
+
+
+
+
+

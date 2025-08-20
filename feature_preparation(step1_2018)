@@ -1,0 +1,473 @@
+// Load study area (ROI)
+var roi = ee.FeatureCollection("projects/ee-karmagis/assets/Tobacco_study_area");
+
+//var roi = ee.FeatureCollection("projects/ee-karmagis/assets/esri_cropMask");
+
+Map.centerObject(roi, 10);
+Map.addLayer(roi, {color: 'black'}, "Tobacco Study Area", false);
+
+// Date ranges for GS and NGS
+var startGS = '2017-12-01';
+var endGS = '2018-04-30'
+var startNGS= '2018-05-01'
+var endNGS= '2018-11-30'
+
+///////////////////////////////////////////////////////////////////////////////////////////////////////////
+
+// Load Sentinel-2 SR Harmonized
+var s2_sr = ee.ImageCollection("COPERNICUS/S2_SR_HARMONIZED")
+    .filterDate(startGS, endNGS)
+    .filterBounds(roi);
+
+// Load the Cloud Score+ collection
+var csPlus = ee.ImageCollection('GOOGLE/CLOUD_SCORE_PLUS/V1/S2_HARMONIZED');
+var csPlusBands = csPlus.first().bandNames();
+
+// Add Cloud Score + bands in the image collection
+var filteredS2WithCs = s2_sr.linkCollection(csPlus, csPlusBands);
+
+// Function to mask pixels with low CS+ QA scores.
+function maskLowQA(image) {
+  var qaBand = 'cs';
+  var clearThreshold = 0.3;
+  var mask = image.select(qaBand).gte(clearThreshold);
+  return image.updateMask(mask);
+}
+
+var filteredMasked = filteredS2WithCs
+  .map(maskLowQA)
+  .select('B.*');
+
+var ngs_s2 = filteredMasked
+  .filterDate(startNGS, endNGS)
+  .median()
+  .select('B.*');
+
+// //Rename
+var ngs_s2 = ngs_s2.rename(ngs_s2.bandNames().map(function(b) { return ee.String(b).cat('_NGS'); }));
+
+
+// Export NGS to asset
+// ****************************************************
+
+var exportPath= 'projects/ee-sahadeb/assets/tobacco/';
+
+Export.image.toAsset({
+  image: ngs_s2.clip(roi),
+  description: 'ngs2018',
+  assetId: exportPath + 'ngs2018',
+  region: roi,
+  scale: 10,
+  maxPixels: 1e10
+});
+//////////////////////////////GS_S2L1//////////////////////////////////////
+
+// Load Sentinel-2 Harmonized
+var s2l1 = ee.ImageCollection("COPERNICUS/S2_HARMONIZED")
+    .filterDate(startGS, endGS)
+    .filterBounds(roi);
+
+// Add Cloud Score + bands in the image collection
+var filteredS2WithCs = s2l1.linkCollection(csPlus, csPlusBands);
+
+// Function to mask pixels with low CS+ QA scores.
+function maskLowQA(image) {
+  var qaBand = 'cs';
+  var clearThreshold = 0.3;
+  var mask = image.select(qaBand).gte(clearThreshold);
+  return image.updateMask(mask);
+}
+
+var filteredMasked = filteredS2WithCs
+  .map(maskLowQA)
+  .select('B.*');
+
+// Filter cloud-masked Sentinel-2 collection
+var gs_s2l1 = filteredMasked
+  .filterDate(startGS, endGS)
+  .select('B.*');
+
+// Import the SIAC module 
+var siac = require('users/marcyinfeng/utils:SIAC');
+
+// Define a function to apply SIAC to each image
+var applySIAC = function(image) {
+  var corrected = siac.get_sur(image);
+  return corrected.divide(10000)
+                  .select('B.*')
+                  .copyProperties(image, image.propertyNames());
+};
+
+// Apply the function to your L1C collection
+var s2L2A = gs_s2l1.map(applySIAC);
+
+var gs_s2= s2L2A.median();
+
+Export.image.toAsset({
+  image: gs_s2.clip(roi),
+  description: 's2composite2018',
+  assetId: exportPath + 's2composite2018',
+  region: roi,
+  scale: 10,
+  maxPixels: 1e10
+});
+
+/////////////////////////////////////////////////////////////////////////////////
+
+
+//GLCM Texture
+var b2_glcm = gs_s2.select('B2').multiply(255).toUint8().glcmTexture({size: 3});
+var b3_glcm = gs_s2.select('B3').multiply(255).toUint8().glcmTexture({size: 3});
+var b4_glcm = gs_s2.select('B4').multiply(255).toUint8().glcmTexture({size: 3});
+var b8_glcm = gs_s2.select('B8').multiply(255).toUint8().glcmTexture({size: 3});
+
+var gsGlcm = b2_glcm
+  .addBands(b3_glcm)
+  .addBands(b4_glcm)
+  .addBands(b8_glcm);
+
+Export.image.toAsset({
+  image: gsGlcm.clip(roi),
+  description: 'gsGlcm2018',
+  assetId: exportPath + 'gsGlcm2018',
+  region: roi,
+  scale: 10,
+  maxPixels: 1e10
+});
+//print(s2composite, 'GlCM textures')
+
+//Indices
+
+function addS2Indices(image) {
+  var blue = image.select('B2');
+  var green = image.select('B3');
+  var red = image.select('B4');
+  var redEdge1 = image.select('B5'); // ~705 nm
+  var redEdge2 = image.select('B6'); // ~740 nm
+  var redEdge3 = image.select('B7'); // ~783 nm
+  var nir = image.select('B8');
+  var narrowNIR = image.select('B8A');
+
+  // NDVI – Normalized Difference Vegetation Index
+  var ndvi = nir.subtract(red).divide(nir.add(red)).rename('NDVI');
+
+  // GNDVI – Green Normalized Difference Vegetation Index
+  var gndvi = nir.subtract(green).divide(nir.add(green)).rename('GNDVI');
+
+  // MSAVI2 – Modified Soil Adjusted Vegetation Index 2
+  var msavi2 = image.expression(
+    '((2 * NIR + 1) - sqrt((2 * NIR + 1) ** 2 - 8 * (NIR - RED))) / 2', {
+      'NIR': nir,
+      'RED': red
+    }).rename('MSAVI2');
+
+  // NDWI – Normalized Difference Water Index
+  var ndwi = green.subtract(nir).divide(green.add(nir)).rename('NDWI');
+
+  // SR – Simple Ratio (aka RVI)
+  var sr = nir.divide(red).rename('SR');
+
+  // MSR – Modified Simple Ratio
+  var msr = sr.subtract(1).divide(sr.add(1)).sqrt().rename('MSR');
+
+  // NDRE – Normalized Difference Red Edge Index (using B8 and B5)
+  var ndre = nir.subtract(redEdge1).divide(nir.add(redEdge1)).rename('NDRE');
+
+  // SRre – Simple Ratio using Red Edge
+  var srre = nir.divide(redEdge1).rename('SRre');
+
+  // MSRre – Modified Simple Ratio using Red Edge
+  var msrre = srre.subtract(1).divide(srre.add(1)).sqrt().rename('MSRre');
+
+  // RVI – Ratio Vegetation Index (same as SR)
+  // var RVI = nir.divide(red).rename('RVI');
+
+  // VDVI – Visible-Band Difference Vegetation Index
+  var VDVI = green.multiply(2).subtract(red).subtract(blue)
+               .divide(green.multiply(2).add(red).add(blue))
+               .rename('VDVI');
+
+  // RDVI – Renormalized Difference Vegetation Index
+  var RDVI = nir.subtract(red).divide(nir.add(red).sqrt()).rename('RDVI');
+
+  // ARVI – Atmospherically Resistant Vegetation Index
+  var gamma = 1.0;
+  var Rb = red.add(red.subtract(blue).multiply(gamma));
+  var ARVI = nir.subtract(Rb).divide(nir.add(Rb)).rename('ARVI');
+
+
+  // SAVI – Soil Adjusted Vegetation Index (L = 0.5)
+  var L = 0.5;
+  var SAVI = nir.subtract(red).multiply(1 + L)
+               .divide(nir.add(red).add(L)).rename('SAVI');
+
+  // TVI – Triangular Vegetation Index
+  var TVI = image.expression(
+    '0.5 * (120 * (NIR - GREEN) - 200 * (RED - GREEN))', {
+      'NIR': nir,
+      'RED': red,
+      'GREEN': green
+    }).rename('TVI');
+
+  // NDRE1 – Normalized Difference Red Edge Index 1 (B6 & B5)
+  var NDRE1 = redEdge2.subtract(redEdge1).divide(redEdge2.add(redEdge1)).rename('NDRE1');
+
+  // NDRE2 – Normalized Difference Red Edge Index 2 (B7 & B5)
+  var NDRE2 = redEdge3.subtract(redEdge1).divide(redEdge3.add(redEdge1)).rename('NDRE2');
+  
+  //NLI- Non-Linear Index
+  var RE3_squared = redEdge3.multiply(redEdge3);
+  var NLI = RE3_squared.subtract(red)
+                       .divide(RE3_squared.add(red))
+                       .rename('NLI');
+                       
+  // //PSRI- Plant Senescence Reflectance Index
+  // var PSRI = red.subtract(blue).divide(redEdge1).rename('PSRI');
+  
+  // // NLI - PSRI
+  // var NLI_PSRI = NLI.subtract(PSRI).rename('NLI_PSRI');
+
+  return image.addBands([
+    ndvi, gndvi, msavi2, ndwi, sr, msr, ndre, srre, msrre,
+    NLI, VDVI, RDVI, ARVI, SAVI, TVI, NDRE1, NDRE2
+  ]);
+}
+
+var s2_indexed = addS2Indices(gs_s2);
+//print(s2_indexed, 'added indices');
+
+////////////////////////////////////////////////////////
+//additional features to improve accuracy
+// 1. Add Latitude and Longitude bands
+var s2_indexed = s2_indexed.addBands(ee.Image.pixelLonLat());
+
+// 2. Add distance to nearest road 
+var roads = ee.FeatureCollection('projects/ee-sahadeb/assets/tobacco/roads_osm_clip_tobacco');
+//Map.addLayer(roads, {color: 'gray'}, 'Roads', false);
+var distance = roads.distance({searchRadius: 1000}).rename('roads_distance');
+//Map.addLayer(distance, {min:0, max:1000, palette: ['blue', 'white']}, 'Distance', false);
+
+var s2_indexed = s2_indexed.addBands(distance);
+
+// 3. Add Neighborhood bands
+
+var kernel = ee.Kernel.square({
+  radius: 1,
+  units: 'pixels',
+})
+var neighbors = s2_indexed.select('NDVI').neighborhoodToBands(kernel);
+
+// var s2_indexed = s2_indexed.addBands(neighbors);
+
+Export.image.toAsset({
+  image: neighbors.clip(roi),
+  description: 'neighbors2018',
+  assetId: exportPath + 'neighbors2018',
+  region: roi,
+  scale: 10,
+  maxPixels: 1e10
+});
+
+// 4. Slope and Elevation
+var glo30 = ee.ImageCollection('COPERNICUS/DEM/GLO30')
+
+var glo30Filtered = glo30
+  .filter(ee.Filter.bounds(roi))
+  .select('DEM');
+
+// Extract the projection
+var demProj = glo30Filtered.first().select(0).projection();
+
+// Create a mosaic and set the projection
+var elevation = glo30Filtered.mosaic().rename('dem')
+  .setDefaultProjection(demProj);
+
+// Compute the slope
+var slope = ee.Terrain.slope(elevation);
+
+var s2_indexed = s2_indexed.addBands(elevation).addBands(slope);
+
+//print(s2_indexed, 'additional features');
+
+
+////////////////////////////////////////////////////////////////////////////
+
+var s1 = ee.ImageCollection("COPERNICUS/S1_GRD")
+var filtered = s1
+  // Filter to get images with VV and VH dual polarization.
+  .filter(ee.Filter.listContains('transmitterReceiverPolarisation', 'VV'))
+  .filter(ee.Filter.listContains('transmitterReceiverPolarisation', 'VH'))
+  .filter(ee.Filter.eq('instrumentMode', 'IW'))
+  // Change the pass to ASCENDING depending on your location
+  .filter(ee.Filter.eq('orbitProperties_pass', 'DESCENDING'))
+  .filterDate(startGS, endGS)
+  .filterBounds(roi)
+  .select('V.')
+
+// Apply Speckle Filter
+var speckleFiltered = filtered.map(refinedLee);
+
+// Mean is preferred for SAR data
+var sarComposite = speckleFiltered.mean()
+var s2_indexed = s2_indexed.addBands(sarComposite)
+
+print(s2_indexed, 'SAR added');
+
+
+// Export the image to asset
+// ****************************************************
+
+var exportPath= 'projects/ee-sahadeb/assets/tobacco/';
+
+Export.image.toAsset({
+  image: s2_indexed.clip(roi),
+  description: 'features2018',
+  assetId: exportPath + 'tobacco_features2018',
+  region: roi,
+  scale: 10,
+  maxPixels: 1e10
+});
+
+
+/////////////////////////////////////////////////////////////////////////////
+// Visualize result
+//Map.addLayer(s2composite, {bands: ['B4', 'B3', 'B2'], min: 0, max: 0.3}, 'S2 RGB (Cloud Masked)');
+
+// Map.addLayer(s2_indexed.select('NDVI'), {min: 0, max: 1, palette: ['white', 'green']}, 'S2 NDVI', false);
+// Map.addLayer(s2_indexed.select('GNDVI'), {min: 0, max: 1, palette: ['red', 'green']}, 'S2 GNDVI', false);
+// Map.addLayer(s2_indexed.select('MSAVI2'), {min: 0, max: 1, palette: ['white', 'red']}, 'S2 MSAVI2', false);
+// Map.addLayer(s2_indexed.select('NDWI'), {min: 0, max: 1, palette: ['white', 'blue']}, 'S2 NDWI', false);
+// Map.addLayer(s2_indexed.select('SR'), {min: 0, max: 1, palette: ['red', 'green']}, 'S2 SR', false);
+// Map.addLayer(s2_indexed.select('SRre'), {min: 0, max: 1, palette: ['red', 'blue']}, 'S2 SRre', false);
+// Map.addLayer(s2_indexed.select('MSRre'), {min: 0, max: 1, palette: ['red', 'blue']}, 'S2 MSRre', false);
+// Map.addLayer(s2_indexed.select('NDRE'), {min: 0, max: 1, palette: ['white', 'darkblue']}, 'S2 NDRE', false);
+// Map.addLayer(s2_indexed.select('MSR'), {min: 0, max: 1, palette: ['white', 'darkgreen']}, 'S2 MSR', false);
+
+/////////////////////////////////////////////////////////////////////////////////////////////////////
+// Speckle Filtering functions
+function powerToDb(img){
+  return ee.Image(10).multiply(img.log10());
+}
+ 
+function dbToPower(img){
+  return ee.Image(10).pow(img.divide(10));
+}
+ 
+// The RL speckle filter
+function refinedLee(image) {
+  var date = image.date();
+  var bandNames = image.bandNames();
+  image = dbToPower(image);
+   
+  var result = ee.ImageCollection(bandNames.map(function(b){
+    var img = image.select([b]);
+     
+        // Set up 3x3 kernels 
+    var weights3 = ee.List.repeat(ee.List.repeat(1,3),3);
+    var kernel3 = ee.Kernel.fixed(3,3, weights3, 1, 1, false);
+   
+    var mean3 = img.reduceNeighborhood(ee.Reducer.mean(), kernel3);
+    var variance3 = img.reduceNeighborhood(ee.Reducer.variance(), kernel3);
+   
+    // Use a sample of the 3x3 windows inside a 7x7 windows to determine gradients and directions
+    var sample_weights = ee.List([[0,0,0,0,0,0,0], [0,1,0,1,0,1,0],[0,0,0,0,0,0,0], [0,1,0,1,0,1,0], [0,0,0,0,0,0,0], [0,1,0,1,0,1,0],[0,0,0,0,0,0,0]]);
+   
+    var sample_kernel = ee.Kernel.fixed(7,7, sample_weights, 3,3, false);
+   
+    // Calculate mean and variance for the sampled windows and store as 9 bands
+    var sample_mean = mean3.neighborhoodToBands(sample_kernel); 
+    var sample_var = variance3.neighborhoodToBands(sample_kernel);
+   
+    // Determine the 4 gradients for the sampled windows
+    var gradients = sample_mean.select(1).subtract(sample_mean.select(7)).abs();
+    gradients = gradients.addBands(sample_mean.select(6).subtract(sample_mean.select(2)).abs());
+    gradients = gradients.addBands(sample_mean.select(3).subtract(sample_mean.select(5)).abs());
+    gradients = gradients.addBands(sample_mean.select(0).subtract(sample_mean.select(8)).abs());
+   
+    // And find the maximum gradient amongst gradient bands
+    var max_gradient = gradients.reduce(ee.Reducer.max());
+   
+    // Create a mask for band pixels that are the maximum gradient
+    var gradmask = gradients.eq(max_gradient);
+   
+    // duplicate gradmask bands: each gradient represents 2 directions
+    gradmask = gradmask.addBands(gradmask);
+   
+    // Determine the 8 directions
+    var directions = sample_mean.select(1).subtract(sample_mean.select(4)).gt(sample_mean.select(4).subtract(sample_mean.select(7))).multiply(1);
+    directions = directions.addBands(sample_mean.select(6).subtract(sample_mean.select(4)).gt(sample_mean.select(4).subtract(sample_mean.select(2))).multiply(2));
+    directions = directions.addBands(sample_mean.select(3).subtract(sample_mean.select(4)).gt(sample_mean.select(4).subtract(sample_mean.select(5))).multiply(3));
+    directions = directions.addBands(sample_mean.select(0).subtract(sample_mean.select(4)).gt(sample_mean.select(4).subtract(sample_mean.select(8))).multiply(4));
+    // The next 4 are the not() of the previous 4
+    directions = directions.addBands(directions.select(0).not().multiply(5));
+    directions = directions.addBands(directions.select(1).not().multiply(6));
+    directions = directions.addBands(directions.select(2).not().multiply(7));
+    directions = directions.addBands(directions.select(3).not().multiply(8));
+   
+    // Mask all values that are not 1-8
+    directions = directions.updateMask(gradmask);
+   
+    // "collapse" the stack into a singe band image 
+    directions = directions.reduce(ee.Reducer.sum());  
+   
+    //var pal = ['ffffff','ff0000','ffff00', '00ff00', '00ffff', '0000ff', 'ff00ff', '000000'];
+    //Map.addLayer(directions.reduce(ee.Reducer.sum()), {min:1, max:8, palette: pal}, 'Directions', false);
+   
+    var sample_stats = sample_var.divide(sample_mean.multiply(sample_mean));
+   
+    // Calculate localNoiseVariance
+    var sigmaV = sample_stats.toArray().arraySort().arraySlice(0,0,5).arrayReduce(ee.Reducer.mean(), [0]);
+   
+    // Set up the 7*7 kernels for directional statistics
+    var rect_weights = ee.List.repeat(ee.List.repeat(0,7),3).cat(ee.List.repeat(ee.List.repeat(1,7),4));
+   
+    var diag_weights = ee.List([[1,0,0,0,0,0,0], [1,1,0,0,0,0,0], [1,1,1,0,0,0,0], 
+      [1,1,1,1,0,0,0], [1,1,1,1,1,0,0], [1,1,1,1,1,1,0], [1,1,1,1,1,1,1]]);
+   
+    var rect_kernel = ee.Kernel.fixed(7,7, rect_weights, 3, 3, false);
+    var diag_kernel = ee.Kernel.fixed(7,7, diag_weights, 3, 3, false);
+   
+    // Create stacks for mean and variance using the original kernels. Mask with relevant direction.
+    var dir_mean = img.reduceNeighborhood(ee.Reducer.mean(), rect_kernel).updateMask(directions.eq(1));
+    var dir_var = img.reduceNeighborhood(ee.Reducer.variance(), rect_kernel).updateMask(directions.eq(1));
+   
+    dir_mean = dir_mean.addBands(img.reduceNeighborhood(ee.Reducer.mean(), diag_kernel).updateMask(directions.eq(2)));
+    dir_var = dir_var.addBands(img.reduceNeighborhood(ee.Reducer.variance(), diag_kernel).updateMask(directions.eq(2)));
+   
+    // and add the bands for rotated kernels
+    for (var i=1; i<4; i++) {
+      dir_mean = dir_mean.addBands(img.reduceNeighborhood(ee.Reducer.mean(), rect_kernel.rotate(i)).updateMask(directions.eq(2*i+1)));
+      dir_var = dir_var.addBands(img.reduceNeighborhood(ee.Reducer.variance(), rect_kernel.rotate(i)).updateMask(directions.eq(2*i+1)));
+      dir_mean = dir_mean.addBands(img.reduceNeighborhood(ee.Reducer.mean(), diag_kernel.rotate(i)).updateMask(directions.eq(2*i+2)));
+      dir_var = dir_var.addBands(img.reduceNeighborhood(ee.Reducer.variance(), diag_kernel.rotate(i)).updateMask(directions.eq(2*i+2)));
+    }
+   
+    // "collapse" the stack into a single band image (due to masking, each pixel has just one value in it's directional band, and is otherwise masked)
+    dir_mean = dir_mean.reduce(ee.Reducer.sum());
+    dir_var = dir_var.reduce(ee.Reducer.sum());
+   
+    // A finally generate the filtered value
+    var varX = dir_var.subtract(dir_mean.multiply(dir_mean).multiply(sigmaV)).divide(sigmaV.add(1.0));
+   
+    var b = varX.divide(dir_var);
+   
+    return dir_mean.add(b.multiply(img.subtract(dir_mean)))
+      .arrayProject([0])
+      // Get a multi-band image bands.
+      .arrayFlatten([['sum']])
+      .float();
+  })).toBands().rename(bandNames);
+  var resultImage = powerToDb(ee.Image(result));
+  return resultImage.set('system:time_start', date.millis());
+}
+/////////////////////////////////////////////////////////////////////////////////////////////////
+
+
+
+
+
+
+
+
+
+

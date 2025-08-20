@@ -1,0 +1,258 @@
+
+/.....DYNAMIC LAND COVER FOR MASKING......///
+
+var roi = ee.FeatureCollection("projects/ee-karmagis/assets/Tobacco_study_area");
+Map.centerObject(roi, 10);
+
+// --- MASTER LEGEND & COMMON COLOR DEFINITIONS ---
+// This dictionary defines the common legend names and their consistent colors.
+// All images will be remapped to the index of these names.
+var masterLegendDict = {
+  "names": [
+    "Water",             // Index 0
+    "Trees",             // Index 1
+    "Flooded Vegetation",// Index 2 (ESRI specific class)
+    "Crops",             // Index 3
+    "Built Area",        // Index 4
+    "Bare Ground",       // Index 5
+    "Snow/Ice",          // Index 6
+    "Clouds",            // Index 7
+    "Rangeland",         // Index 8 (ESRI specific class)
+    "Grass",             // Index 9 (DW specific)
+    "Shrub & Scrub"      // Index 10 (DW specific)
+  ],
+  "colors": [
+    "#1A5BAB", // Water (ESRI color)
+    "#358221", // Trees (ESRI color)
+    "#87D19E", // Flooded Vegetation (ESRI color)
+    "#FFDB5C", // Crops (ESRI color)
+    "#ED022A", // Built Area (ESRI color)
+    "#EDE9E4", // Bare Ground (ESRI color)
+    "#F2FAFF", // Snow/Ice (ESRI color)
+    "#C8C8C8", // Clouds (ESRI color)
+    "#C6AD8D", // Rangeland (ESRI color)
+    "#88B053", // Grass (DW original color)
+    "#E49635"  // Shrub & Scrub (DW original color)
+  ]
+};
+
+// --- ESRI LULC Setup ---
+// ESRI original values: 1, 2, 4, 5, 7, 8, 9, 10, 11
+// Mapping these original values to the index in masterLegendDict.names
+var esriOriginalValues = [1, 2, 4, 5, 7, 8, 9, 10, 11];
+var esriToMasterIndex = [
+  masterLegendDict.names.indexOf("Water"),
+  masterLegendDict.names.indexOf("Trees"),
+  masterLegendDict.names.indexOf("Flooded Vegetation"),
+  masterLegendDict.names.indexOf("Crops"),
+  masterLegendDict.names.indexOf("Built Area"),
+  masterLegendDict.names.indexOf("Bare Ground"),
+  masterLegendDict.names.indexOf("Snow/Ice"),
+  masterLegendDict.names.indexOf("Clouds"),
+  masterLegendDict.names.indexOf("Rangeland")
+];
+
+// ESRI Remapping function: converts ESRI's native class values to master legend indices
+function esriRemapperToMasterIndex(image) {
+  return image.remap(esriOriginalValues, esriToMasterIndex)
+              .updateMask(image.neq(0)); // mask zero if needed
+}
+
+// Load the ESRI LULC collection
+var esri_lulc10 = ee.ImageCollection("projects/sat-io/open-datasets/landcover/ESRI_Global-LULC_10m_TS");
+var esri_lulc_2018_raw = esri_lulc10
+  .filterDate('2018-01-01', '2018-12-31')
+  .mosaic()
+  .clip(roi);
+
+var esri_remapped_to_master = esriRemapperToMasterIndex(esri_lulc_2018_raw);
+
+
+// --- Dynamic World Setup ---
+// DW original values: 0, 1, 2, 3, 4, 5, 6, 7, 8
+// Mapping these original values to the index in masterLegendDict.names
+var dwOriginalValues = [0, 1, 2, 3, 4, 5, 6, 7, 8];
+var dwToMasterIndex = [
+  masterLegendDict.names.indexOf("Water"),
+  masterLegendDict.names.indexOf("Trees"),
+  masterLegendDict.names.indexOf("Grass"),          // Maps to 'Grass' in master legend
+  masterLegendDict.names.indexOf("Crops"),
+  masterLegendDict.names.indexOf("Shrub & Scrub"),  // Maps to 'Shrub & Scrub' in master legend
+  masterLegendDict.names.indexOf("Built Area"),     // This is DW's original class 5
+  masterLegendDict.names.indexOf("Bare Ground"),
+  masterLegendDict.names.indexOf("Snow/Ice"),       // This is DW's original class 7
+  masterLegendDict.names.indexOf("Clouds")
+];
+
+// Dynamic World Remapping function: converts DW's native class values to master legend indices
+function dwRemapToMasterIndex(image) {
+  return image.remap(dwOriginalValues, dwToMasterIndex);
+}
+
+// Load Dynamic World V1 image collection
+var dw = ee.ImageCollection('GOOGLE/DYNAMICWORLD/V1')
+  .filterBounds(roi)
+  .filterDate('2018-01-01', '2018-12-31')
+  .select('label');
+
+var dwMode = dw.mode().clip(roi);
+var dw_remapped_to_master = dwRemapToMasterIndex(dwMode);
+
+
+// --- Common Legend Creation Function ---
+var legend = ui.Panel({
+  style: {
+    position: 'bottom-left',
+    padding: '8px 15px'
+  }
+});
+
+function addCategoricalLegend(panel, dict, title) {
+  var legendTitle = ui.Label({
+    value: title,
+    style: {
+      fontWeight: 'bold',
+      fontSize: '18px',
+      margin: '0 0 4px 0',
+      padding: '0'
+    }
+  });
+  panel.add(legendTitle);
+
+  var loading = ui.Label('Loading legend...', {
+    margin: '2px 0 4px 0'
+  });
+  panel.add(loading);
+
+  var makeRow = function(color, name) {
+    var colorBox = ui.Label({
+      style: {
+        backgroundColor: color,
+        padding: '8px',
+        margin: '0 0 4px 0'
+      }
+    });
+    var description = ui.Label({
+      value: name,
+      style: {margin: '0 0 4px 6px'}
+    });
+    return ui.Panel({
+      widgets: [colorBox, description],
+      layout: ui.Panel.Layout.Flow('horizontal')
+    });
+  };
+
+  var palette = dict['colors'];
+  var names = dict['names'];
+  loading.style().set('shown', false);
+
+  for (var i = 0; i < names.length; i++) {
+    panel.add(makeRow(palette[i], names[i]));
+  }
+  Map.add(panel);
+}
+
+// Add the common legend to the map
+addCategoricalLegend(legend, masterLegendDict, 'Land Cover Classes');
+
+
+// --- Map Layers ---
+Map.centerObject(roi, 10);
+
+// Layer 1: ESRI - All Classes
+Map.addLayer(esri_remapped_to_master, {
+  min: 0,
+  max: masterLegendDict.colors.length - 1,
+  palette: masterLegendDict.colors
+}, 'ESRI - All Classes');
+
+
+// --- DEBUGGING LAYER FOR DYNAMIC WORLD ---
+// Add Dynamic World's original classification with its default palette.
+// Check this layer to see if the problem pixels are already classified as 'Snow & Ice' (class 7)
+// by the original DW product.
+var dwOriginalPalette = [
+  '419BDF', // 0 - Water
+  '397D49', // 1 - Trees
+  '88B053', // 2 - Grass
+  '7A87C6', // 3 - Crops
+  'E49635', // 4 - Shrub & Scrub
+  'DFC35A', // 5 - Built area
+  'C4281B', // 6 - Bare ground
+  'A59B8F', // 7 - Snow & Ice
+  'B39FE1'  // 8 - Cloud
+];
+Map.addLayer(dwMode, {min: 0, max: 8, palette: dwOriginalPalette}, 'Dynamic World - Original Labels (DEBUG)');
+// --- END DEBUGGING LAYER ---
+
+
+// Layer 2: Dynamic World - All Classes (using remapped indices and common palette)
+Map.addLayer(dw_remapped_to_master, {
+  min: 0,
+  max: masterLegendDict.colors.length - 1,
+  palette: masterLegendDict.colors
+}, 'Dynamic World - All Classes');
+
+
+// Layer 3: ESRI - Cropland Only (using master legend index for Crops)
+var esriCropsOnly = esri_remapped_to_master.updateMask(
+  esri_remapped_to_master.eq(masterLegendDict.names.indexOf("Crops"))
+);
+Map.addLayer(esriCropsOnly, {
+  min: masterLegendDict.names.indexOf("Crops"),
+  max: masterLegendDict.names.indexOf("Crops"),
+  palette: [masterLegendDict.colors[masterLegendDict.names.indexOf("Crops")]]
+}, 'ESRI - Cropland Only');
+
+
+// Layer 4: ESRI - Crops + Rangeland
+var esriCropsRangeland = esri_remapped_to_master.updateMask(
+  esri_remapped_to_master.eq(masterLegendDict.names.indexOf("Crops"))
+  .or(esri_remapped_to_master.eq(masterLegendDict.names.indexOf("Rangeland")))
+);
+// Remap to a simple 0, 1 for consistent two-color visualization
+var esriCropsRangeland_simplified = esriCropsRangeland.remap(
+  [masterLegendDict.names.indexOf("Crops"), masterLegendDict.names.indexOf("Rangeland")],
+  [0, 1]
+);
+var esriCropsRangelandPalette = [
+  masterLegendDict.colors[masterLegendDict.names.indexOf("Crops")],
+  masterLegendDict.colors[masterLegendDict.names.indexOf("Rangeland")]
+];
+Map.addLayer(esriCropsRangeland_simplified, {
+  min: 0,
+  max: 1,
+  palette: esriCropsRangelandPalette
+}, 'ESRI - Crops + Rangeland');
+
+
+// Layer 5: Dynamic World - Cropland Only (using master legend index for Crops)
+var dwCropsOnly = dw_remapped_to_master.updateMask(
+  dw_remapped_to_master.eq(masterLegendDict.names.indexOf("Crops"))
+);
+Map.addLayer(dwCropsOnly, {
+  min: masterLegendDict.names.indexOf("Crops"),
+  max: masterLegendDict.names.indexOf("Crops"),
+  palette: [masterLegendDict.colors[masterLegendDict.names.indexOf("Crops")]]
+}, 'Dynamic World - Cropland Only');
+
+
+// Layer 6: Dynamic World - Crops + Shrub & Scrub
+var dwCropsShrub = dw_remapped_to_master.updateMask(
+  dw_remapped_to_master.eq(masterLegendDict.names.indexOf("Crops"))
+  .or(dw_remapped_to_master.eq(masterLegendDict.names.indexOf("Shrub & Scrub")))
+);
+// Remap to a simple 0, 1 for consistent two-color visualization
+var dwCropsShrub_simplified = dwCropsShrub.remap(
+  [masterLegendDict.names.indexOf("Crops"), masterLegendDict.names.indexOf("Shrub & Scrub")],
+  [0, 1]
+);
+var dwCropsShrubPalette = [
+  masterLegendDict.colors[masterLegendDict.names.indexOf("Crops")],
+  masterLegendDict.colors[masterLegendDict.names.indexOf("Shrub & Scrub")]
+];
+Map.addLayer(dwCropsShrub_simplified, {
+  min: 0,
+  max: 1,
+  palette: dwCropsShrubPalette
+}, 'Dynamic World - Crops + Shrub & Scrub');

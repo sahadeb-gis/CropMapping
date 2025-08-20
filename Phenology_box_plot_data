@@ -1,0 +1,142 @@
+
+
+// (Keeping the definition for context, but assuming it's already available)
+var fieldPolygon = ee.FeatureCollection("projects/ee-karmagis/assets/bandarban_crop_classification");
+var getPointsPerClass = function(polygons, classProperty, nPointsPerClass) {
+  var classValues = polygons.aggregate_array(classProperty).distinct();
+  var sampledPointsList = classValues.map(function(classId) {
+    classId = ee.Number(classId);
+    var classPolygons = polygons.filter(ee.Filter.eq(classProperty, classId));
+    var points = ee.FeatureCollection.randomPoints(classPolygons, nPointsPerClass);
+    var taggedPoints = points.map(function(pt) {
+      return pt.set(classProperty, classId);
+    });
+    return taggedPoints;
+  });
+  return ee.FeatureCollection(sampledPointsList).flatten();
+};
+var GCPs = getPointsPerClass(fieldPolygon, 'Id', 300);
+var tobaccoGCPs = GCPs.filter(ee.Filter.eq('Id', 1));
+
+// Add a unique ID to each tobacco GCP, which is helpful for tracing in the output
+tobaccoGCPs = tobaccoGCPs.map(function(feature) {
+  return feature.set('GCP_ID', feature.get('system:index'));
+});
+
+Map.addLayer(tobaccoGCPs, {color: 'blue'}, 'Tobacco GCPs');
+Map.centerObject(tobaccoGCPs, 14);
+
+
+///////////////////////////////////////////////////////////////////////////////////////////////////////////
+// The L1C to L2A conversion code (from your previous question) goes here
+// I'm including it directly for a complete, runnable example.
+
+// Load study area (ROI) - Assuming 'roi' is the same as 'fieldPolygon' for this example or you define a different ROI
+var roi = ee.FeatureCollection("projects/ee-karmagis/assets/Tobacco_study_area"); // Or use fieldPolygon.geometry() if appropriate
+
+// Map.centerObject(roi, 10); // You already have centerObject for GCPs
+// Map.addLayer(roi, {color: 'black'}, "Tobacco Study Area", false); // If you want to visualize ROI
+
+// Date ranges for GS and NGS (adjust as needed for your data)
+var startGS = '2023-10-01'; // Match with your export date range
+var endGS = '2024-09-30';   // Match with your export date range
+
+
+// Load Sentinel-2 Harmonized
+var s2_sr = ee.ImageCollection("COPERNICUS/S2_HARMONIZED")
+    .filterDate(startGS, endGS)
+    .filterBounds(tobaccoGCPs); // Filter by the bounds of your GCPs for efficiency
+
+// Load the Cloud Score+ collection
+var csPlus = ee.ImageCollection('GOOGLE/CLOUD_SCORE_PLUS/V1/S2_HARMONIZED');
+var csPlusBands = csPlus.first().bandNames();
+
+// Add Cloud Score + bands in the image collection
+var filteredS2WithCs = s2_sr.linkCollection(csPlus, csPlusBands);
+
+// Function to mask pixels with low CS+ QA scores.
+function maskLowQA(image) {
+  var qaBand = 'cs';
+  var clearThreshold = 0.3;
+  var mask = image.select(qaBand).gte(clearThreshold);
+  return image.updateMask(mask);
+}
+
+var filteredMasked = filteredS2WithCs
+    .map(maskLowQA)
+    .select('B.*'); // Select only the band data
+
+// Filter cloud-masked Sentinel-2 collection (this filter might be redundant after the initial one, but good for clarity)
+var gs_s2l1 = filteredMasked
+    .filterDate(startGS, endGS)
+    .select('B.*'); // Ensure only band data is passed to SIAC
+
+
+// Import the SIAC module
+var siac = require('users/marcyinfeng/utils:SIAC');
+
+// Define a function to apply SIAC to each image
+var applySIAC = function(image) {
+  var corrected = siac.get_sur(image);
+  return corrected.divide(10000) // Scale to 0-1 reflectance
+                  .select('B.*') // Select only the corrected bands
+                  .copyProperties(image, ['system:time_start', 'system:index']); // Keep essential properties
+};
+
+// Apply the function to your L1C collection
+var s2L2A = gs_s2l1.map(applySIAC);
+
+// Add NDVI to the L2A collection
+function addNDVI_L2A(image) {
+  // Use 'B8' and 'B4' for NDVI calculation on L2A data
+  var ndvi = image.normalizedDifference(['B8', 'B4']).rename('ndvi');
+  return image.addBands(ndvi);
+}
+
+var s2L2A_withNdvi = s2L2A.map(addNDVI_L2A);
+
+// Print the composite to inspect (optional)
+// var s2composite= s2L2A.median();
+// print(s2composite);
+
+
+// -----------------------------------------------------------------------------
+// Export Data Section (Adapted for L2A)
+// -----------------------------------------------------------------------------
+
+// Function to extract NDVI at each point and add date property
+var extractNdviAtPoints = function(image) {
+  var date = image.date().format('YYYY-MM-dd'); // Format date as desired
+  var ndvi = image.select('ndvi');
+
+  // Sample the NDVI band at each of the tobacco GCPs
+  var sampledFeatures = ndvi.sampleRegions({
+    collection: tobaccoGCPs,
+    properties: ['GCP_ID', 'Id'], // Include original GCP_ID and 'Id'
+    scale: 10, // Use the appropriate scale for Sentinel-2
+    tileScale: 4 // Adjust if you hit memory limits for large number of points/images
+  });
+
+  // Add the date as a property to each sampled feature
+  return sampledFeatures.map(function(feature) {
+    return feature.set('Date', date);
+  });
+};
+
+// Map the sampling function over the L2A NDVI image collection
+var allSampledNdviData_L2A = s2L2A_withNdvi.map(extractNdviAtPoints).flatten();
+
+// Print the first few elements to inspect the data structure
+print('Sampled L2A NDVI Data (first 100 features):', allSampledNdviData_L2A.limit(100));
+
+// Export the data to Google Drive as a CSV file
+Export.table.toDrive({
+  collection: allSampledNdviData_L2A,
+  folder: 'GEE',
+  description: 'Tobacco_GCP_NDVI_Values_2024_L2A', // Name for the export task (changed for L2A)
+  fileFormat: 'CSV', // Can also be 'GeoJSON', 'TFRecord', 'KML', 'KMZ'
+  selectors: ['GCP_ID', 'Id', 'Date', 'ndvi'] // Specify columns to include in the CSV
+});
+
+
+

@@ -1,0 +1,42 @@
+//Datasets
+var esri= ee.ImageCollection("projects/sat-io/open-datasets/landcover/ESRI_Global-LULC_10m_TS");
+
+// Study Area
+var upazila= ee.FeatureCollection("projects/ee-karmagis/assets/Tobacco_study_area");
+var geometry= upazila.geometry();
+Map.centerObject(geometry, 8);
+
+var filtered = esri
+  .filter(ee.Filter.date('2018-01-01', '2018-12-31'))
+  .filter(ee.Filter.bounds(geometry));
+
+var landcover2018 = filtered.mosaic().clip(geometry);
+
+Map.addLayer(landcover2018, {
+  min: 1,
+  max: 9,
+  palette: [
+    '#1A5BAB', // Water
+    '#358221', // Trees
+    '#87D19E', // Flooded Vegetation
+    '#FFDB5C', // Crops
+    '#ED022A', // Built Area
+    '#EDE9E4', // Bare Ground
+    '#F2FAFF', // Snow/Ice
+    '#C8C8C8', // Clouds
+    '#C6AD8D'  // Rangeland
+  ]
+}, 'Landcover 2018 (Remapped)');
+
+
+//export
+Export.image.toDrive({
+  image: landcover2018,
+  description: 'TobaccoLU_2018',
+  folder: 'earthengine',
+  fileNamePrefix: 'TobaccoLU_2018',
+  region: geometry,
+  scale: 10,
+  maxPixels: 1e12
+})
+

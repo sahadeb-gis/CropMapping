@@ -1,0 +1,75 @@
+// Load study area (ROI)
+var roi = ee.FeatureCollection("projects/ee-karmagis/assets/Tobacco_study_area");
+
+Map.centerObject(roi, 10);
+Map.addLayer(roi, {color: 'black'}, "Tobacco Study Area", false);
+
+
+// Date ranges for GS and NGS
+var startGS = '2017-12-01';
+var endGS = '2018-04-30'
+
+
+///////////////////////////////////////////////////////////////////////////////////////////////////////////
+
+// Load Sentinel-2 Harmonized
+var s2_sr = ee.ImageCollection("COPERNICUS/S2_HARMONIZED")
+    .filterDate(startGS, endGS)
+    .filterBounds(roi);
+
+print(s2_sr);
+
+// Load the Cloud Score+ collection
+var csPlus = ee.ImageCollection('GOOGLE/CLOUD_SCORE_PLUS/V1/S2_HARMONIZED');
+var csPlusBands = csPlus.first().bandNames();
+
+// Add Cloud Score + bands in the image collection
+var filteredS2WithCs = s2_sr.linkCollection(csPlus, csPlusBands);
+
+// Function to mask pixels with low CS+ QA scores.
+function maskLowQA(image) {
+  var qaBand = 'cs';
+  var clearThreshold = 0.3;
+  var mask = image.select(qaBand).gte(clearThreshold);
+  return image.updateMask(mask);
+}
+
+var filteredMasked = filteredS2WithCs
+  .map(maskLowQA)
+  .select('B.*');
+
+// Filter cloud-masked Sentinel-2 collection
+var gs_s2l1 = filteredMasked
+  .filterDate(startGS, endGS)
+  .select('B.*');
+
+
+// Import the SIAC module 
+var siac = require('users/marcyinfeng/utils:SIAC');
+
+// Define a function to apply SIAC to each image
+var applySIAC = function(image) {
+  var corrected = siac.get_sur(image);
+  return corrected.divide(10000)
+                  .select('B.*')
+                  .copyProperties(image, image.propertyNames());
+};
+
+// Apply the function to your L1C collection
+var s2L2A = gs_s2l1.map(applySIAC);
+
+var s2composite= s2L2A.median();
+
+print(s2composite);
+
+
+var exportPath= 'projects/ee-sahadeb/assets/tobacco/';
+
+Export.image.toAsset({
+  image: s2composite.clip(roi),
+  description: 's2composite2018',
+  assetId: exportPath + 's2composite2018',
+  region: roi,
+  scale: 10,
+  maxPixels: 1e10
+});
